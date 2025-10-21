@@ -51,7 +51,7 @@
 
 	Author
 	~~~~~~
-	David Barr, aka javidx9, ©OneLoneCoder 2019
+	David Barr, aka javidx9, ï¿½OneLoneCoder 2019
 */
 
 
@@ -59,13 +59,20 @@
 
 IMPORTANT !!!!
 
-THIS CLASS IS VERY UNFINISHED
+THIS CLASS NOW INCLUDES ALL 5 CHANNELS (Updated 2025)
+- Pulse 1 & 2 (Square waves)
+- Triangle (Bass/melody)
+- Noise (Percussion)
+- DMC (Sample playback)
 
 */
 #pragma once
 
 #include <cstdint>
 #include <functional>
+
+// Forward declaration to avoid circular dependency
+class Bus;
 
 class olc2A03
 {
@@ -327,12 +334,72 @@ private:
 	double noise_sample = 0;
 	double noise_output = 0;
 
+	// Triangle Wave Channel
+	struct linearcounter
+	{
+		uint8_t counter = 0x00;
+		uint8_t reload = 0x00;
+		bool control = false;
+		bool reload_flag = false;
+
+		uint8_t clock()
+		{
+			if (reload_flag)
+			{
+				counter = reload;
+			}
+			else if (counter > 0)
+			{
+				counter--;
+			}
+
+			if (!control)
+			{
+				reload_flag = false;
+			}
+
+			return counter;
+		}
+	};
+
+	bool triangle_enable = false;
+	bool triangle_halt = false;
+	sequencer triangle_seq;
+	lengthcounter triangle_lc;
+	linearcounter triangle_linear;
+	double triangle_output = 0;
+
+	// DMC (Delta Modulation Channel)
+	struct dmc_reader
+	{
+		uint16_t sample_address = 0xC000;
+		uint16_t sample_length = 1;
+		uint16_t current_address = 0xC000;
+		uint16_t current_length = 0;
+		uint8_t sample_buffer = 0;
+		bool sample_buffer_empty = true;
+	};
+
+	bool dmc_enable = false;
+	bool dmc_irq_enable = false;
+	bool dmc_irq_flag = false;
+	bool dmc_loop = false;
+	uint8_t dmc_rate = 0;
+	uint8_t dmc_output_level = 0;
+	uint8_t dmc_output_bits = 0;
+	uint8_t dmc_output_shift = 0;
+	bool dmc_output_silence = true;
+	dmc_reader dmc_read;
+	double dmc_sample = 0;
 
 public:
 	uint16_t pulse1_visual = 0;
 	uint16_t pulse2_visual = 0;
 	uint16_t noise_visual = 0;
 	uint16_t triangle_visual = 0;
-	
+
+	// DMC needs access to CPU memory for sample playback
+	Bus* bus_ptr = nullptr;
+	void ConnectBus(Bus* b) { bus_ptr = b; }
 };
 

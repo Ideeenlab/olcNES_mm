@@ -51,7 +51,7 @@
 
 	Author
 	~~~~~~
-	David Barr, aka javidx9, ©OneLoneCoder 2019
+	David Barr, aka javidx9, ï¿½OneLoneCoder 2019
 */
 
 #include "Bus.h"
@@ -60,7 +60,8 @@ Bus::Bus()
 {
 	// Connect CPU to communication bus
 	cpu.ConnectBus(this);
-	
+	// Connect APU to communication bus (needed for DMC sample reading)
+	apu.ConnectBus(this);
 }
 
 

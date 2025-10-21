@@ -1,4 +1,5 @@
 #include "olc2A03.h"
+#include "Bus.h"
 
 /*
 	olc::NES - APU
@@ -53,7 +54,7 @@
 
 	Author
 	~~~~~~
-	David Barr, aka javidx9, ©OneLoneCoder 2019
+	David Barr, aka javidx9, ï¿½OneLoneCoder 2019
 */
 
 uint8_t olc2A03::length_table[] = {  10, 254, 20,  2, 40,  4, 80,  6,
@@ -64,6 +65,9 @@ uint8_t olc2A03::length_table[] = {  10, 254, 20,  2, 40,  4, 80,  6,
 olc2A03::olc2A03()
 {
 	noise_seq.sequence = 0xDBDB;
+	// Triangle wave uses a 32-step waveform, handled via lookup table in clock()
+	triangle_seq.sequence = 0;
+	triangle_seq.reload = 0;
 }
 
 
@@ -145,6 +149,27 @@ void olc2A03::cpuWrite(uint16_t addr, uint8_t data)
 		break;
 
 	case 0x4008:
+		// Triangle linear counter setup
+		triangle_linear.control = data & 0x80;
+		triangle_halt = data & 0x80;
+		triangle_linear.reload = data & 0x7F;
+		break;
+
+	case 0x4009:
+		// Unused
+		break;
+
+	case 0x400A:
+		// Triangle timer low
+		triangle_seq.reload = (triangle_seq.reload & 0xFF00) | data;
+		break;
+
+	case 0x400B:
+		// Triangle timer high and length counter load
+		triangle_seq.reload = (uint16_t)((data & 0x07)) << 8 | (triangle_seq.reload & 0x00FF);
+		triangle_seq.timer = triangle_seq.reload;
+		triangle_lc.counter = length_table[(data & 0xF8) >> 3];
+		triangle_linear.reload_flag = true;
 		break;
 
 	case 0x400C:
@@ -175,17 +200,61 @@ void olc2A03::cpuWrite(uint16_t addr, uint8_t data)
 		}
 		break;
 
+	case 0x400F:
+		noise_lc.counter = length_table[(data & 0xF8) >> 3];
+		noise_env.start = true;
+		break;
+
+	case 0x4010:
+		// DMC flags and rate
+		dmc_irq_enable = data & 0x80;
+		dmc_loop = data & 0x40;
+		dmc_rate = data & 0x0F;
+		if (!dmc_irq_enable)
+			dmc_irq_flag = false;
+		break;
+
+	case 0x4011:
+		// DMC direct load
+		dmc_output_level = data & 0x7F;
+		break;
+
+	case 0x4012:
+		// DMC sample address
+		dmc_read.sample_address = 0xC000 | (uint16_t)(data << 6);
+		break;
+
+	case 0x4013:
+		// DMC sample length
+		dmc_read.sample_length = (uint16_t)(data << 4) | 0x0001;
+		break;
+
 	case 0x4015: // APU STATUS
 		pulse1_enable = data & 0x01;
 		pulse2_enable = data & 0x02;
-		noise_enable = data & 0x04;
+		triangle_enable = data & 0x04;
+		noise_enable = data & 0x08;
+		dmc_enable = data & 0x10;
+
+		// If DMC is disabled, clear remaining bytes counter
+		if (!dmc_enable)
+		{
+			dmc_read.current_length = 0;
+		}
+		else if (dmc_read.current_length == 0)
+		{
+			// Restart sample if enabled and not already playing
+			dmc_read.current_address = dmc_read.sample_address;
+			dmc_read.current_length = dmc_read.sample_length;
+		}
+
+		// Clear DMC IRQ flag
+		dmc_irq_flag = false;
 		break;
 
-	case 0x400F:
-		pulse1_env.start = true;
-		pulse2_env.start = true;
-		noise_env.start = true;
-		noise_lc.counter = length_table[(data & 0xF8) >> 3];
+	case 0x4017:
+		// Frame counter - not fully implemented
+		// This would control 4-step vs 5-step sequencing mode
 		break;
 	}
 }
@@ -196,9 +265,16 @@ uint8_t olc2A03::cpuRead(uint16_t addr)
 
 	if (addr == 0x4015)
 	{
-	//	data |= (pulse1_lc.counter > 0) ? 0x01 : 0x00;
-	//	data |= (pulse2_lc.counter > 0) ? 0x02 : 0x00;		
-	//	data |= (noise_lc.counter > 0) ? 0x04 : 0x00;
+		// Status register
+		data |= (pulse1_lc.counter > 0) ? 0x01 : 0x00;
+		data |= (pulse2_lc.counter > 0) ? 0x02 : 0x00;
+		data |= (triangle_lc.counter > 0) ? 0x04 : 0x00;
+		data |= (noise_lc.counter > 0) ? 0x08 : 0x00;
+		data |= (dmc_read.current_length > 0) ? 0x10 : 0x00;
+		data |= dmc_irq_flag ? 0x80 : 0x00;
+
+		// Reading clears DMC IRQ flag
+		// Note: Frame IRQ flag (bit 6) not implemented
 	}
 
 	return data;
@@ -264,8 +340,15 @@ void olc2A03::clock()
 			pulse1_lc.clock(pulse1_enable, pulse1_halt);
 			pulse2_lc.clock(pulse2_enable, pulse2_halt);
 			noise_lc.clock(noise_enable, noise_halt);
+			triangle_lc.clock(triangle_enable, triangle_halt);
 			pulse1_sweep.clock(pulse1_seq.reload, 0);
 			pulse2_sweep.clock(pulse2_seq.reload, 1);
+		}
+
+		// Quarter frame clocks also update triangle linear counter
+		if (bQuarterFrameClock)
+		{
+			triangle_linear.clock();
 		}
 
 	//	if (bUseRawMode)
@@ -326,9 +409,124 @@ void olc2A03::clock()
 			noise_output = (double)noise_seq.output * ((double)(noise_env.output-1) / 16.0);
 		}
 
+		// Update Triangle Channel ================================
+		// Triangle wave has no volume control, uses linear counter instead
+		static const uint8_t triangle_waveform[32] = {
+			15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1,  0,
+			 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15
+		};
+
+		static uint8_t triangle_step = 0;
+
+		triangle_seq.clock(triangle_enable, [&](uint32_t &s)
+		{
+			// Advance through the 32-step triangle waveform
+			triangle_step = (triangle_step + 1) % 32;
+		});
+
+		// Triangle outputs only if length counter and linear counter are non-zero
+		if (triangle_lc.counter > 0 && triangle_linear.counter > 0 && triangle_seq.timer >= 2)
+		{
+			triangle_output = (double)triangle_waveform[triangle_step] / 15.0;
+		}
+		else
+		{
+			triangle_output = 0;
+		}
+
+		// Update DMC Channel ================================
+		// DMC rate table (CPU cycles per sample bit)
+		static const uint16_t dmc_rate_table[16] = {
+			428, 380, 340, 320, 286, 254, 226, 214,
+			190, 160, 142, 128, 106,  84,  72,  54
+		};
+
+		// DMC timer countdown
+		static uint16_t dmc_timer = 0;
+
+		if (dmc_enable && dmc_read.current_length > 0)
+		{
+			// Check if we need to read a new sample byte
+			if (dmc_read.sample_buffer_empty && dmc_read.current_length > 0)
+			{
+				// Read sample from CPU memory (requires bus access)
+				if (bus_ptr != nullptr)
+				{
+					dmc_read.sample_buffer = bus_ptr->cpuRead(dmc_read.current_address, true);
+					dmc_read.sample_buffer_empty = false;
+
+					// Advance to next byte
+					dmc_read.current_address++;
+					if (dmc_read.current_address == 0x0000)
+						dmc_read.current_address = 0x8000; // Wrap around
+
+					dmc_read.current_length--;
+
+					// Check if sample complete
+					if (dmc_read.current_length == 0)
+					{
+						if (dmc_loop)
+						{
+							// Restart sample
+							dmc_read.current_address = dmc_read.sample_address;
+							dmc_read.current_length = dmc_read.sample_length;
+						}
+						else if (dmc_irq_enable)
+						{
+							dmc_irq_flag = true;
+						}
+					}
+				}
+			}
+
+			// Output bits at the specified rate
+			dmc_timer--;
+			if (dmc_timer == 0)
+			{
+				dmc_timer = dmc_rate_table[dmc_rate];
+
+				if (!dmc_output_silence)
+				{
+					// Shift out a bit
+					if (dmc_output_shift & 0x01)
+					{
+						if (dmc_output_level <= 125)
+							dmc_output_level += 2;
+					}
+					else
+					{
+						if (dmc_output_level >= 2)
+							dmc_output_level -= 2;
+					}
+					dmc_output_shift >>= 1;
+					dmc_output_bits--;
+
+					if (dmc_output_bits == 0)
+					{
+						dmc_output_bits = 8;
+
+						if (!dmc_read.sample_buffer_empty)
+						{
+							dmc_output_shift = dmc_read.sample_buffer;
+							dmc_output_silence = false;
+							dmc_read.sample_buffer_empty = true;
+						}
+						else
+						{
+							dmc_output_silence = true;
+						}
+					}
+				}
+			}
+		}
+
+		dmc_sample = (double)dmc_output_level / 127.0;
+
 		if (!pulse1_enable) pulse1_output = 0;
 		if (!pulse2_enable) pulse2_output = 0;
+		if (!triangle_enable) triangle_output = 0;
 		if (!noise_enable) noise_output = 0;
+		if (!dmc_enable) dmc_sample = 0;
 
 	}
 
@@ -338,6 +536,7 @@ void olc2A03::clock()
 
 	pulse1_visual = (pulse1_enable && pulse1_env.output > 1 && !pulse1_sweep.mute) ? pulse1_seq.reload : 2047;
 	pulse2_visual = (pulse2_enable && pulse2_env.output > 1 && !pulse2_sweep.mute) ? pulse2_seq.reload : 2047;
+	triangle_visual = (triangle_enable && triangle_lc.counter > 0 && triangle_linear.counter > 0) ? triangle_seq.reload : 2047;
 	noise_visual = (noise_enable && noise_env.output > 1) ? noise_seq.reload : 2047;
 
 	clock_counter++;
@@ -345,17 +544,29 @@ void olc2A03::clock()
 
 double olc2A03::GetOutputSample()
 {
-	if (bUseRawMode)
+	// Use the proper NES audio mixing formula
+	// Reference: https://www.nesdev.org/wiki/APU_Mixer
+
+	// Pulse channel mixing
+	double pulse_out = 0.0;
+	if (pulse1_output != 0.0 || pulse2_output != 0.0)
 	{
-		return (pulse1_sample - 0.5) * 0.5
-			+ (pulse2_sample - 0.5) * 0.5;
+		pulse_out = 95.88 / ((8128.0 / (pulse1_output * 15.0 + pulse2_output * 15.0)) + 100.0);
 	}
-	else
+
+	// TND (Triangle, Noise, DMC) mixing
+	double tnd_out = 0.0;
+	double triangle_val = triangle_output * 15.0;
+	double noise_val = noise_output * 15.0;
+	double dmc_val = dmc_sample * 127.0;
+
+	if (triangle_val != 0.0 || noise_val != 0.0 || dmc_val != 0.0)
 	{
-		return ((1.0 * pulse1_output) - 0.8) * 0.1 +
-			((1.0 * pulse2_output) - 0.8) * 0.1 +
-			((2.0 * (noise_output - 0.5))) * 0.1;
+		tnd_out = 159.79 / ((1.0 / (triangle_val / 8227.0 + noise_val / 12241.0 + dmc_val / 22638.0)) + 100.0);
 	}
+
+	// Combine and normalize to roughly -0.5 to 0.5 range
+	return (pulse_out + tnd_out - 0.5) * 0.5;
 }
 
 void olc2A03::reset()
